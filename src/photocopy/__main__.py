@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import sys
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -14,8 +16,9 @@ from pymobiledevice3.exceptions import (
     PyMobileDevice3Exception,
     UserDeniedPairingError,
 )
+from sqlalchemy.exc import OperationalError
 
-from photocopy import db, device, explorer, services, usb
+from photocopy import copycheck, db, device, explorer, services, settings, usb
 
 app = typer.Typer(add_completion=False)
 logger = logging.getLogger("photocopy")
@@ -89,6 +92,17 @@ def check_wpd_enumerator() -> None:
     logger.info("%s is running", name)
 
 
+def check_explorer() -> None:
+    """Exit non-zero unless the iPhone is visible in File Explorer."""
+    location = rf"This PC\{explorer.PHONE_NAME}\{explorer.STORAGE_NAME}"
+    if not explorer.phone_visible():
+        raise fail(
+            f"iPhone not found in File Explorer ({location}). "
+            "Unlock the phone and tap Allow when asked about this computer."
+        )
+    logger.info("iPhone found in File Explorer (%s)", location)
+
+
 def show_usb_status() -> None:
     """Report Apple and failed USB devices; exit non-zero if no working iPhone is found."""
     devices = usb.list_usb_devices()
@@ -119,8 +133,132 @@ def show_usb_status() -> None:
         raise fail("No working iPhone on USB. Check the cable and unlock the phone.")
 
 
+@contextmanager
+def explorer_errors(path: str) -> Iterator[None]:
+    """Turn File Explorer errors into readable messages and a non-zero exit."""
+    try:
+        yield
+    except explorer.PhoneNotFoundError:
+        raise fail("No iPhone found. Connect it via USB and unlock it.") from None
+    except explorer.PathNotFoundError:
+        raise fail(f"No such directory on iPhone: {path}") from None
+
+
+def show_files_by_size(path: str, limit: int, *, large: bool) -> None:
+    """Log every file under ``path`` below ``limit`` bytes (or at/above it if ``large``),
+    then a summary."""
+    shown = other = unknown = total = 0
+    with explorer_errors(path):
+        for file_path, entry in explorer.walk(path):
+            if entry.size is None:
+                unknown += 1
+            elif (entry.size >= limit) == large:
+                shown += 1
+                total += entry.size
+                logger.info("%10s  %s", format_bytes(entry.size), file_path)
+            else:
+                other += 1
+    if large:
+        template = "%d files of %s or more (%s total), %d smaller, %d with unknown size"
+    else:
+        template = "%d files under %s (%s total), %d larger, %d with unknown size"
+    logger.info(template, shown, format_bytes(limit), format_bytes(total), other, unknown)
+
+
+def show_copy_status(source: str, destination: Path) -> None:
+    """Log files under ``source`` that are not fully copied to ``destination``, then a summary."""
+    counts = Counter[copycheck.CopyState]()
+    to_copy = 0
+    with explorer_errors(source):
+        for status in copycheck.check_copy(source, destination):
+            counts[status.state] += 1
+            size = "" if status.source_size is None else format_bytes(status.source_size)
+            match status.state:
+                case copycheck.CopyState.MISSING:
+                    to_copy += status.source_size or 0
+                    logger.info("%10s  %s (missing)", size, status.source)
+                case copycheck.CopyState.SIZE_DIFFERS:
+                    to_copy += status.source_size or 0
+                    logger.error(
+                        "%10s  %s (size differs: %s in destination)",
+                        size,
+                        status.source,
+                        format_bytes(status.destination_size or 0),
+                    )
+                case copycheck.CopyState.UNKNOWN:
+                    logger.info("%10s  %s (size unknown on iPhone)", size, status.source)
+    logger.info(
+        "%d copied, %d missing, %d size differs, %d unknown (%s to copy)",
+        counts[copycheck.CopyState.COPIED],
+        counts[copycheck.CopyState.MISSING],
+        counts[copycheck.CopyState.SIZE_DIFFERS],
+        counts[copycheck.CopyState.UNKNOWN],
+        format_bytes(to_copy),
+    )
+
+
+def show_dir_status(destination_root: Path) -> None:
+    """Log iPhone photo folders that are missing or partial in ``destination_root``."""
+    counts = Counter[copycheck.DirState]()
+    with explorer_errors(explorer.PHOTOS_DIR):
+        for status in copycheck.check_dirs(destination_root):
+            counts[status.state] += 1
+            match status.state:
+                case copycheck.DirState.MISSING:
+                    logger.info("%6d files  %s (missing)", status.source_files, status.name)
+                case copycheck.DirState.PARTIAL:
+                    logger.info(
+                        "%6d files  %s (partial: %d in destination)",
+                        status.source_files,
+                        status.name,
+                        status.destination_files,
+                    )
+    logger.info(
+        "%d copied, %d missing, %d partial",
+        counts[copycheck.DirState.COPIED],
+        counts[copycheck.DirState.MISSING],
+        counts[copycheck.DirState.PARTIAL],
+    )
+
+
+def resolve_destination(given: Path | None) -> Path:
+    """Return ``given`` or the destination setting, exiting non-zero if it is not a folder."""
+    destination = given or load_settings().destination
+    if destination is None:
+        raise fail(
+            "No destination folder. Give one on the command line "
+            "or set destination in settings.json."
+        )
+    if not destination.is_dir():
+        raise fail(f"Destination folder not found: {destination}")
+    return destination
+
+
+def load_settings() -> settings.Settings:
+    """Load settings, exiting non-zero if the settings file is invalid."""
+    try:
+        return settings.load_settings()
+    except settings.SettingsError as exc:
+        raise fail(str(exc)) from None
+
+
+def show_settings() -> None:
+    """Log the current settings and where they came from."""
+    path = settings.SETTINGS_FILE.resolve()
+    current = load_settings()
+    if settings.SETTINGS_FILE.exists():
+        logger.info("Settings file: %s", path)
+    else:
+        logger.info("Settings file: %s (not found, using defaults)", path)
+    for name, value in current.model_dump().items():
+        logger.info("  %-15s %s", f"{name}:", "(not set)" if value is None else value)
+
+
 @app.command(no_args_is_help=True)
 def main(
+    settings_: Annotated[
+        bool, typer.Option("--settings", help="Show the current settings.")
+    ] = False,
     init_db: Annotated[
         bool, typer.Option("--init-db", help="Create the database of copied files.")
     ] = False,
@@ -132,19 +270,88 @@ def main(
         bool,
         typer.Option("--check-usb", help="Check USB devices for an iPhone or failed devices."),
     ] = False,
-    list_dir: Annotated[
-        str | None,
+    list_iphone: Annotated[
+        bool,
         typer.Option(
-            "--list", metavar="DIR", help="List the contents of a directory on the iPhone."
+            "--list-iphone", help=f"List DIR on the iPhone (default: {explorer.PHOTOS_DIR})."
+        ),
+    ] = False,
+    list_iphone_small: Annotated[
+        bool,
+        typer.Option(
+            "--list-iphone-small",
+            help="List files under the small_file_mb setting in DIR and its subdirectories.",
+        ),
+    ] = False,
+    list_iphone_large: Annotated[
+        bool,
+        typer.Option(
+            "--list-iphone-large",
+            help="List files at or over the small_file_mb setting in DIR and its subdirectories.",
+        ),
+    ] = False,
+    check_dirs: Annotated[
+        bool,
+        typer.Option(
+            "--check-dirs",
+            help=f"List folders in {explorer.PHOTOS_DIR} not yet copied to the destination root "
+            "given as DIR (default: destination setting).",
+        ),
+    ] = False,
+    check_copy: Annotated[
+        bool,
+        typer.Option(
+            "--check-copy",
+            help="List files in DIR on the iPhone that are not yet copied to DEST.",
+        ),
+    ] = False,
+    directory: Annotated[
+        str | None,
+        typer.Argument(
+            metavar="DIR",
+            help=f"Directory on the iPhone for the list and copy options "
+            f"(default: {explorer.PHOTOS_DIR}); destination root for --check-dirs.",
+            show_default=False,
+        ),
+    ] = None,
+    destination: Annotated[
+        Path | None,
+        typer.Argument(
+            metavar="DEST",
+            help="Destination folder for --check-copy (default: destination setting).",
+            show_default=False,
         ),
     ] = None,
 ) -> None:
     """Copy iPhone photos to an NFS location."""
+    iphone_dir_options = list_iphone or list_iphone_small or list_iphone_large or check_copy
+    if directory is not None and not (iphone_dir_options or check_dirs):
+        raise typer.BadParameter(
+            "DIR can only be used with --list-iphone, --list-iphone-small, "
+            "--list-iphone-large, --check-copy or --check-dirs.",
+            param_hint="DIR",
+        )
+    if directory is not None and check_dirs and iphone_dir_options:
+        raise typer.BadParameter(
+            "--check-dirs uses DIR as the destination root, so it cannot be combined with "
+            "the list options or --check-copy when DIR is given.",
+            param_hint="DIR",
+        )
+    if destination is not None and not check_copy:
+        raise typer.BadParameter("DEST can only be used with --check-copy.", param_hint="DEST")
+    path = directory or explorer.PHOTOS_DIR
+    if settings_:
+        show_settings()
     if init_db:
-        db.init_db()
-        logger.info("Initialized database: %s", db.DEFAULT_DATABASE.resolve())
+        database = load_settings().database
+        try:
+            db.init_db(database)
+        except OperationalError:
+            raise fail(f"Could not create database: {database.resolve()}") from None
+        logger.info("Initialized database: %s", database.resolve())
     if check_phone:
         check_wpd_enumerator()
+        check_explorer()
         with phone_errors():
             status = asyncio.run(device.check_phone())
         logger.info("iPhone connected")
@@ -160,15 +367,20 @@ def main(
         logger.info("  Photos:   %d folders in %s", status.photo_folders, device.PHOTOS_DIR)
     if check_usb:
         show_usb_status()
-    if list_dir is not None:
-        try:
-            entries = explorer.list_dir(list_dir)
-        except explorer.PhoneNotFoundError:
-            raise fail("No iPhone found. Connect it via USB and unlock it.") from None
-        except explorer.PathNotFoundError:
-            raise fail(f"No such directory on iPhone: {list_dir}") from None
+    if list_iphone:
+        with explorer_errors(path):
+            entries = explorer.list_dir(path)
         for entry in entries:
-            logger.info(entry)
+            size = "" if entry.size is None else format_bytes(entry.size)
+            logger.info("%10s  %s", size, entry)
+    if list_iphone_small:
+        show_files_by_size(path, load_settings().small_file_bytes, large=False)
+    if list_iphone_large:
+        show_files_by_size(path, load_settings().small_file_bytes, large=True)
+    if check_dirs:
+        show_dir_status(resolve_destination(Path(directory) if directory else None))
+    if check_copy:
+        show_copy_status(path, resolve_destination(destination))
 
 
 def run() -> None:

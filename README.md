@@ -2,12 +2,20 @@
 
 This is a small utility program written in Python to help copy iPhone photos to a NFS location.
 
+The problem with just using File Explorer on Windows to move files is that it sometimes errors with large files.
+This makes it difficult to determine where the copy left off.
+Also for some files, File Explorer will only copy part of the file, resulting in a corrupted copy.
+
 The features are:
 
 - Works on Windows, runs in Python 3.
 - Non-destructive copy, it only copies it does not delete.
 - Stores copied files in to metadata in SQLite database.
 - Manages user settings via settings.json file.
+
+The iPhone stores files in folders with the following format `/DCIM/YYYYMM__`.
+The copy commands will keep the same `YYYYMM__` folder structure in the destination folder.
+
 
 ## Available commands
 
@@ -18,6 +26,10 @@ The following commands are supported:
 Show help
 
     python -m photocopy --help
+
+Show settings
+
+    python -m photocopy --settings
 
 Initialize the database
 
@@ -33,7 +45,24 @@ Check USB devices and look for iPhone or failed USB devices
 
 List the contents of a directory
 
-    python -m photocopy --list <dir>
+    python -m photocopy --list-iphone <dir>
+
+List only the small files in a directory. Uses settings for small size limit.
+
+    python -m photocopy --list-iphone-small
+
+List only the large files in a directory. Uses settings for small size limit.
+
+    python -m photocopy --list-iphone-large
+
+Checks the source and destination root folders and list directories that are not yet copied.
+
+    python -m photocopy --check-dirs <dest root>
+
+Checks the source and destination folders and lists files that are not yet copied.
+
+    python -m photocopy --check-copy <iphone folder> <dest folder>
+
 
 ## About the database
 
