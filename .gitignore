@@ -9,3 +9,6 @@ dist/
 # Local user data
 settings.json
 *.db
+
+# Generated documentation
+docs/

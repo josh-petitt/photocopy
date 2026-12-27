@@ -1,4 +1,7 @@
 {
     "destination": "\\\\nas\\photos",
-    "database": "photocopy.db"
+    "database": "photocopy.db",
+    "small_file_mb": 30,
+    "picture_extensions": [".HEIC", ".JPG", ".JPEG", ".PNG", ".3GP"],
+    "movie_extensions": [".MOV"]
 }

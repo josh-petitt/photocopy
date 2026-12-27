@@ -1,31 +1,50 @@
 """Compare files on the iPhone with their copies in the destination folder."""
 
-from collections.abc import Iterator
-from dataclasses import dataclass
+import re
+from collections.abc import Collection, Iterable, Iterator
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
 from photocopy import explorer
 
+AAE = ".AAE"  # Photo edits, named after the photo: IMG_0001.HEIC -> IMG_0001.AAE.
+_NUMBER = re.compile(r" \(\d+\)$")  # Added by explorer.walk to duplicate names.
+
 
 class CopyState(StrEnum):
+    """The state of a file's copy in the destination.
+
+    UNKNOWN means Windows did not report the file's size on the iPhone.
+    """
+
     COPIED = "copied"
     MISSING = "missing"
     SIZE_DIFFERS = "size differs"
-    UNKNOWN = "unknown"  # Windows did not report the size on the iPhone.
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
 class CopyStatus:
-    """An iPhone file and the state of its copy in the destination."""
+    """An iPhone file and the state of its copy in the destination.
+
+    Attributes:
+        source: The file's path on the iPhone, as given by ``explorer.walk``.
+        destination: Where the file is copied to.
+        source_size: Bytes on the iPhone; None if Windows does not report it.
+        destination_size: Bytes of the copy; None if there is no copy.
+        source_id: The ``Entry.id`` of the iPhone file.
+    """
 
     source: str
     destination: Path
     source_size: int | None
     destination_size: int | None
+    source_id: str = field(default="", compare=False)
 
     @property
     def state(self) -> CopyState:
+        """Compare the sizes of the file and its copy."""
         if self.destination_size is None:
             return CopyState.MISSING
         if self.source_size is None:
@@ -36,19 +55,29 @@ class CopyStatus:
 
 
 def destination_for(source: str, source_root: str, destination_root: Path) -> Path:
-    """Return where ``source`` is copied to under ``destination_root``.
+    """Return where ``source`` under ``source_root`` is copied to.
 
-    Paths are kept relative to /DCIM, so the YYYYMM__ folders are kept in the
-    destination. Sources outside /DCIM are kept relative to ``source_root``.
+    ``destination_root`` is the folder that corresponds to ``source_root``.
     """
-    path = PurePosixPath(source)
+    path = PurePosixPath(source).relative_to(PurePosixPath("/", source_root))
+    return destination_root.joinpath(*path.parts)
+
+
+def photos_destination(photos_root: Path, source_root: str) -> Path | None:
+    """Return the folder that corresponds to ``source_root``, or None if outside /DCIM.
+
+    ``photos_root`` is the folder that corresponds to /DCIM. This keeps the YYYYMM__
+    folders: /DCIM/202612__ corresponds to photos_root/202612__.
+    """
     root = PurePosixPath("/", source_root)
     photos = PurePosixPath(explorer.PHOTOS_DIR)
-    base = photos if root == photos or photos in root.parents else root
-    return destination_root.joinpath(*path.relative_to(base).parts)
+    if root != photos and photos not in root.parents:
+        return None
+    return photos_root.joinpath(*root.relative_to(photos).parts)
 
 
 def _size(path: Path) -> int | None:
+    """Return the size of a local file in bytes, or None if it does not exist."""
     try:
         return path.stat().st_size
     except FileNotFoundError:
@@ -56,21 +85,34 @@ def _size(path: Path) -> int | None:
 
 
 class DirState(StrEnum):
+    """The state of a folder's copy in the destination root.
+
+    PARTIAL means the destination has fewer files than the iPhone.
+    """
+
     COPIED = "copied"
     MISSING = "missing"
-    PARTIAL = "partial"  # Fewer files in the destination than on the iPhone.
+    PARTIAL = "partial"
 
 
 @dataclass(frozen=True)
 class DirStatus:
-    """An iPhone photo folder and the state of its copy in the destination root."""
+    """An iPhone photo folder and the state of its copy in the destination root.
+
+    Attributes:
+        name: The folder name, such as 202612__.
+        source_files: The number of files in the folder on the iPhone.
+        destination_files: The number of files in the destination folder; None if
+            the folder is not in the destination.
+    """
 
     name: str
     source_files: int
-    destination_files: int | None  # None if the folder is not in the destination.
+    destination_files: int | None
 
     @property
     def state(self) -> DirState:
+        """Compare the number of files on the iPhone and in the destination."""
         if self.destination_files is None:
             return DirState.MISSING
         if self.destination_files < self.source_files:
@@ -79,6 +121,7 @@ class DirStatus:
 
 
 def _count_files(path: Path) -> int | None:
+    """Return the number of files directly in a local folder, or None if it is missing."""
     if not path.is_dir():
         return None
     return sum(1 for child in path.iterdir() if child.is_file())
@@ -98,4 +141,40 @@ def check_copy(source_root: str, destination_root: Path) -> Iterator[CopyStatus]
     """Yield the copy status of every file under ``source_root`` on the iPhone."""
     for source, entry in explorer.walk(source_root):
         destination = destination_for(source, source_root, destination_root)
-        yield CopyStatus(source, destination, entry.size, _size(destination))
+        yield CopyStatus(source, destination, entry.size, _size(destination), entry.id)
+
+
+def original_name(source: str) -> str:
+    """Return the file name of ``source`` without a duplicate number.
+
+    ``explorer.walk`` numbers duplicate names; this undoes it: "IMG_0001 (2).AAE"
+    becomes "IMG_0001.AAE".
+    """
+    path = PurePosixPath(source)
+    return _NUMBER.sub("", path.stem) + path.suffix
+
+
+def _group(source: str) -> tuple[PurePosixPath, str]:
+    """Return the folder and the name without extension or duplicate number."""
+    path = PurePosixPath(source)
+    return path.parent, _NUMBER.sub("", path.stem)
+
+
+def select_with_aae(
+    statuses: Iterable[CopyStatus], extensions: Collection[str]
+) -> list[CopyStatus]:
+    """Return the files with one of ``extensions``, plus the .AAE edit files that belong to them.
+
+    An .AAE file belongs to a file in the same folder with the same name. The order is kept.
+    """
+    statuses = list(statuses)
+    wanted = {extension.upper() for extension in extensions}
+    groups = {
+        _group(s.source) for s in statuses if PurePosixPath(s.source).suffix.upper() in wanted
+    }
+    return [
+        s
+        for s in statuses
+        if (suffix := PurePosixPath(s.source).suffix.upper()) in wanted
+        or (suffix == AAE and _group(s.source) in groups)
+    ]

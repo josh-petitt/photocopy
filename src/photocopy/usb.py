@@ -24,7 +24,13 @@ PROBLEMS = {
 
 @dataclass(frozen=True)
 class UsbDevice:
-    """A USB device and its Device Manager status."""
+    r"""A USB device and its Device Manager status.
+
+    Attributes:
+        name: The device name shown in Device Manager.
+        device_id: The Windows device instance ID, such as USB\VID_05AC&PID_12A8\<serial>.
+        error_code: The Device Manager error code; 0 when the device is working.
+    """
 
     name: str
     device_id: str
@@ -32,14 +38,17 @@ class UsbDevice:
 
     @property
     def is_apple(self) -> bool:
+        """Whether Apple made the device, judged by its USB vendor ID."""
         return rf"\{APPLE_VENDOR_ID}&" in self.device_id.upper()
 
     @property
     def has_failed(self) -> bool:
+        """Whether Device Manager reports a problem; a disconnected device has not failed."""
         return self.error_code not in (0, NOT_PRESENT)
 
     @property
     def problem(self) -> str:
+        """A description of the device's Device Manager error code."""
         return PROBLEMS.get(self.error_code, "Device has a problem.")
 
     @property

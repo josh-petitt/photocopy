@@ -9,6 +9,7 @@ description = "Non-destructively copy iPhone photos to an NFS location."
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
+    "exifread",
     "pydantic",
     "pymobiledevice3",
     "pywin32; sys_platform == 'win32'",
@@ -18,8 +19,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "mypy",
     "pytest",
     "ruff",
+    "types-pywin32",
 ]
 
 [project.scripts]
@@ -46,4 +49,17 @@ select = [
     "B",   # flake8-bugbear
     "UP",  # pyupgrade
     "SIM", # flake8-simplify
+    "D",   # pydocstyle: docstrings for pydoc
 ]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+# Test names say what they test, so tests need no docstrings.
+"tests/**" = ["D1"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests", "scripts"]
+mypy_path = "src"

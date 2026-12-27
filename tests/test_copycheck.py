@@ -11,6 +11,8 @@ from photocopy.copycheck import (
     check_copy,
     check_dirs,
     destination_for,
+    photos_destination,
+    select_with_aae,
 )
 
 DEST = Path("dest")
@@ -20,14 +22,29 @@ DEST = Path("dest")
     ("source", "source_root", "expected"),
     [
         ("/DCIM/202612__/IMG_0001.HEIC", "/DCIM", DEST / "202612__" / "IMG_0001.HEIC"),
-        ("/DCIM/202612__/IMG_0001.HEIC", "/DCIM/202612__", DEST / "202612__" / "IMG_0001.HEIC"),
-        ("/DCIM/202612__/IMG_0001.HEIC", "DCIM/202612__", DEST / "202612__" / "IMG_0001.HEIC"),
+        ("/DCIM/202612__/IMG_0001.HEIC", "/DCIM/202612__", DEST / "IMG_0001.HEIC"),
+        ("/DCIM/202612__/IMG_0001.HEIC", "DCIM/202612__", DEST / "IMG_0001.HEIC"),
         ("/DCIM/202612__/IMG_0001.HEIC", "/", DEST / "DCIM" / "202612__" / "IMG_0001.HEIC"),
         ("/Other/a/file.txt", "/Other", DEST / "a" / "file.txt"),
     ],
 )
 def test_destination_for(source: str, source_root: str, expected: Path) -> None:
     assert destination_for(source, source_root, DEST) == expected
+
+
+@pytest.mark.parametrize(
+    ("source_root", "expected"),
+    [
+        ("/DCIM", DEST),
+        ("/DCIM/202612__", DEST / "202612__"),
+        ("DCIM/202612__/", DEST / "202612__"),
+        ("/", None),
+        ("/Other", None),
+        ("/DCIMX", None),
+    ],
+)
+def test_photos_destination(source_root: str, expected: Path | None) -> None:
+    assert photos_destination(DEST, source_root) == expected
 
 
 @pytest.mark.parametrize(
@@ -112,4 +129,29 @@ def test_check_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         DirStatus("202610__", 1, None),
         DirStatus("202611__", 2, 2),
         DirStatus("202612__", 3, 1),
+    ]
+
+
+def status(source: str) -> CopyStatus:
+    return CopyStatus(source, DEST / source.rsplit("/", 1)[1], 1, None)
+
+
+def test_select_with_aae() -> None:
+    statuses = [
+        status("/DCIM/202612__/IMG_0001.AAE"),
+        status("/DCIM/202612__/IMG_0001 (2).AAE"),
+        status("/DCIM/202612__/IMG_0001.HEIC"),
+        status("/DCIM/202612__/IMG_0001.MOV"),  # Live Photo video: a movie, not a picture.
+        status("/DCIM/202612__/IMG_0002.MOV"),
+        status("/DCIM/202612__/IMG_0002.AAE"),  # Belongs to a movie only.
+        status("/DCIM/202612__/IMG_0003.png"),
+        status("/DCIM/202611__/IMG_0001.AAE"),  # Same name, but a different folder.
+        status("/DCIM/202612__/IMG_0004.JPEG"),
+    ]
+    selected = select_with_aae(statuses, (".HEIC", ".JPG", ".PNG"))
+    assert [s.source for s in selected] == [
+        "/DCIM/202612__/IMG_0001.AAE",
+        "/DCIM/202612__/IMG_0001 (2).AAE",
+        "/DCIM/202612__/IMG_0001.HEIC",
+        "/DCIM/202612__/IMG_0003.png",
     ]
