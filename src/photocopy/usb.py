@@ -1,5 +1,6 @@
 """USB devices as seen by Windows Device Manager."""
 
+import re
 from dataclasses import dataclass
 
 import win32com.client
@@ -20,6 +21,22 @@ PROBLEMS = {
     39: "Driver is corrupted or missing.",
     43: "Windows stopped this device because it reported problems.",
 }
+
+_UDID = re.compile(r"[0-9a-f]{40}|[0-9A-F]{8}-?[0-9A-F]{16}", re.IGNORECASE)
+
+
+def normalize_udid(text: str) -> str | None:
+    """Return a UDID as the iPhone gives it, or None if ``text`` is not a UDID.
+
+    That is 00008101-001125D42E81001E, or 40 lower-case digits for older iPhones. Windows
+    leaves out the hyphen.
+    """
+    if not _UDID.fullmatch(text):
+        return None
+    if len(text) == 40:
+        return text.lower()
+    digits = text.replace("-", "").upper()
+    return f"{digits[:8]}-{digits[8:]}"
 
 
 @dataclass(frozen=True)
@@ -62,6 +79,20 @@ class UsbDevice:
         if "&MI_" in hardware.upper() or "&" in instance:
             return None
         return instance
+
+
+def connected_udids() -> list[str]:
+    """Return the UDIDs of the iPhones connected by USB, sorted.
+
+    This does not need Apple Mobile Device Service. Other Apple devices, such as
+    keyboards, have serial numbers that are not UDIDs.
+    """
+    udids = {
+        normalize_udid(device.serial)
+        for device in list_usb_devices()
+        if device.is_apple and device.serial and device.error_code != NOT_PRESENT
+    }
+    return sorted(udid for udid in udids if udid is not None)
 
 
 def list_usb_devices() -> list[UsbDevice]:

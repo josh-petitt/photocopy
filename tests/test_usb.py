@@ -1,5 +1,6 @@
 import pytest
 
+from photocopy import usb
 from photocopy.usb import UsbDevice
 
 PHONE = UsbDevice(
@@ -33,3 +34,11 @@ def test_has_failed(code: int, failed: bool) -> None:
 def test_problem() -> None:
     assert "reported problems" in UsbDevice("Device", "USB\\X\1", 43).problem
     assert UsbDevice("Device", "USB\\X\1", 99).problem == "Device has a problem."
+
+
+def test_connected_udids(monkeypatch: pytest.MonkeyPatch) -> None:
+    unplugged = UsbDevice("iPhone", r"USB\VID_05AC&PID_12A8\00008110000A1B2C3D4E5F60", 45)
+    apple_keyboard = UsbDevice("Keyboard", r"USB\VID_05AC&PID_0267\F0T1234ABCD", 0)
+    devices = [PHONE, PHONE_INTERFACE, HUB, KEYBOARD, unplugged, apple_keyboard]
+    monkeypatch.setattr(usb, "list_usb_devices", lambda: devices)
+    assert usb.connected_udids() == ["00008101-001125D42E81001E"]

@@ -411,14 +411,36 @@ def copy_pictures(source: str, destination: Path, extensions: tuple[str, ...]) -
     copy_files(source, destination, pictures, "not pictures or unknown size")
 
 
-def resolve_destination(given: Path | None) -> Path:
-    """Return ``given`` or the destination setting, exiting non-zero if it is not a folder."""
-    destination = given or load_settings().destination
+def configured_destination() -> Path:
+    """Return the destination root from the settings, exiting non-zero if there is none.
+
+    The connected iPhone is only looked up if the ``destinations`` setting is used.
+    """
+    current = load_settings()
+    destination = current.destination
+    phone = ""
+    if current.destinations:
+        udids = usb.connected_udids()
+        if not udids:
+            raise fail("No iPhone found. Connect it via USB and unlock it.")
+        if len(udids) > 1:
+            raise fail(
+                f"More than one iPhone is connected ({', '.join(udids)}), so the destination "
+                "is not clear. Connect only one."
+            )
+        destination = current.destination_for_phone(udids[0])
+        phone = f" for iPhone {udids[0]}"
     if destination is None:
         raise fail(
-            "No destination folder. Give one on the command line "
-            "or set destination in settings.json."
+            f"No destination folder{phone}. Give one on the command line "
+            "or set destination or destinations in settings.json."
         )
+    return destination
+
+
+def resolve_destination(given: Path | None) -> Path:
+    """Return ``given`` or the iPhone's destination setting; exit non-zero if not a folder."""
+    destination = given or configured_destination()
     if not destination.is_dir():
         raise fail(f"Destination folder not found: {quoted(destination)}")
     return destination
@@ -537,7 +559,8 @@ def copy_movie(
             return
         if not db.is_initialized(database):
             raise fail(
-                f"Database not ready: {quoted(database.resolve())}. Create it with --init-db."
+                f"Database not ready: {quoted(database.resolve())}. "
+                "Create or update it with --init-db."
             )
         replacing = destination.exists()
         logger.info(
@@ -548,7 +571,7 @@ def copy_movie(
         )
         start = time.perf_counter()
         try:
-            asyncio.run(device.copy_file(movie, destination))
+            hashes = asyncio.run(device.copy_file(movie, destination))
         except (copier.CopyError, OSError) as exc:
             raise fail(f"Failed to copy {quoted(path)}: {exc}") from None
     seconds = max(time.perf_counter() - start, 0.001)
@@ -569,6 +592,8 @@ def copy_movie(
             destination_path=str(destination.absolute()),
             size=movie.size,
             modified_at=movie.modified_at or datetime.now(UTC),
+            phone_sha1=hashes.phone,
+            copy_sha1=hashes.copy,
         )
     except SQLAlchemyError as exc:
         raise fail(
@@ -582,12 +607,15 @@ def copy_dir(source: str, destination: Path, database: Path) -> None:
 
     File Explorer lists the files, in its YYYYMM__ folders, and where each is copied to.
     Each file is matched to its real file on the iPhone by name and size, or by size
-    alone when the iPhone stores it under another name, then copied with pymobiledevice3
-    and recorded in ``database``. Exits non-zero after trying every file if any could not
-    be matched, copied or recorded.
+    alone when the iPhone stores it under another name, then copied with pymobiledevice3,
+    checked against the SHA-1 hash calculated by the iPhone, and recorded with both hashes
+    in ``database``. Exits non-zero after trying every file if any could not be matched,
+    copied or recorded.
     """
     if not db.is_initialized(database):
-        raise fail(f"Database not ready: {quoted(database.resolve())}. Create it with --init-db.")
+        raise fail(
+            f"Database not ready: {quoted(database.resolve())}. Create or update it with --init-db."
+        )
     require_pymobiledevice3()
     with explorer_errors(source):
         statuses = list(copycheck.check_copy(source, destination))
@@ -643,7 +671,7 @@ async def _copy_with_pymobiledevice3(
             )
             start = time.perf_counter()
             try:
-                await session.copy_file(phone_file, status.destination)
+                hashes = await session.copy_file(phone_file, status.destination)
             except (copier.CopyError, AfcException, OSError) as exc:
                 counts["failed"] += 1
                 logger.error("Failed to copy %s: %s", quoted(status.source), exc)
@@ -656,6 +684,8 @@ async def _copy_with_pymobiledevice3(
                     destination_path=str(status.destination.absolute()),
                     size=phone_file.size,
                     modified_at=phone_file.modified_at or datetime.now(UTC),
+                    phone_sha1=hashes.phone,
+                    copy_sha1=hashes.copy,
                 )
             except SQLAlchemyError as exc:
                 counts["failed"] += 1
@@ -685,7 +715,12 @@ def load_settings() -> settings.Settings:
 
 
 def show_database(database: Path) -> None:
-    """Log each copied file recorded in ``database``, oldest first, then a count."""
+    """Log each copied file recorded in ``database``, oldest first, then a count.
+
+    Each line has the iPhone's UDID and the file's SHA-1 hash, or "-" if it was recorded
+    before hashes were stored. A copy is only recorded if its hash matches the iPhone's, so
+    one is shown.
+    """
     if not database.is_file():
         raise fail(f"Database not found: {quoted(database.resolve())}. Create it with --init-db.")
     try:
@@ -693,13 +728,15 @@ def show_database(database: Path) -> None:
     except OperationalError as exc:
         raise fail(
             f"Could not read database {quoted(database.resolve())}: {exc.orig}. "
-            "Create it with --init-db."
+            "Create or update it with --init-db."
         ) from None
     for record in records:
         logger.info(
-            "%s  %10s  %s -> %s",
+            "%s  %10s  %-40s  %-25s  %s -> %s",
             f"{record.copied_at:%Y-%m-%d %H:%M}",
             format_bytes(record.size),
+            record.copy_sha1 or "-",
+            record.device_id,
             quoted(record.source_path),
             quoted(record.destination_path),
         )
@@ -717,8 +754,10 @@ def show_settings() -> None:
     values = current.model_dump()
     width = max(len(name) for name in values) + 1
     for name, value in values.items():
-        if value is None:
+        if value is None or value == {}:
             text = "(not set)"
+        elif isinstance(value, dict):
+            text = ", ".join(f"{udid} -> {quoted(path)}" for udid, path in value.items())
         elif isinstance(value, tuple):
             text = ", ".join(value)
         elif isinstance(value, Path):

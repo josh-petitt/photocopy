@@ -155,3 +155,30 @@ def test_select_with_aae() -> None:
         "/DCIM/202612__/IMG_0001.HEIC",
         "/DCIM/202612__/IMG_0003.png",
     ]
+
+
+@pytest.mark.parametrize(
+    ("copies", "expected"),
+    [
+        ({}, ["a.AAE", "a (2).AAE"]),
+        ({"a.AAE": 10}, ["a.AAE", "a (2).AAE"]),
+        ({"a.AAE": 10, "a (17).AAE": 20}, ["a.AAE", "a (17).AAE"]),  # Copied by File Explorer.
+        ({"a.AAE": 20, "a (1).AAE": 10}, ["a (1).AAE", "a.AAE"]),
+        ({"a.AAE": 20}, ["a (2).AAE", "a.AAE"]),  # Does not replace the other file's copy.
+        ({"a.AAE": 20, "a (2).AAE": 5}, ["a (3).AAE", "a.AAE"]),
+        ({"a.AAE": 10, "a (17).AAE": 5}, ["a.AAE", "a (2).AAE"]),  # Another size.
+    ],
+)
+def test_check_copy_duplicate_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, copies: dict[str, int], expected: list[str]
+) -> None:
+    files = [
+        ("/DCIM/202612__/a.AAE", explorer.Entry("a.AAE", False, 10)),
+        ("/DCIM/202612__/a (2).AAE", explorer.Entry("a.AAE", False, 20)),
+    ]
+    monkeypatch.setattr(explorer, "walk", lambda path: iter(files))
+    for name, size in copies.items():
+        (tmp_path / name).write_bytes(b"x" * size)
+    statuses = list(check_copy("/DCIM/202612__", tmp_path))
+    assert [s.destination.name for s in statuses] == expected
+    assert [s.destination_size for s in statuses] == [copies.get(name) for name in expected]

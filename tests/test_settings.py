@@ -73,3 +73,34 @@ def test_invalid_extensions(tmp_path: Path, value: str) -> None:
     path.write_text(f'{{"picture_extensions": {value}}}')
     with pytest.raises(SettingsError, match="picture_extensions"):
         load_settings(path)
+
+
+def test_destinations_by_phone(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    old = "0123456789abcdef0123456789abcdef01234567"
+    path.write_text(
+        '{"destination": "other", "destinations": '
+        f'{{"00008101001125d42e81001e": "mine", "{old.upper()}": "old"}}}}'
+    )
+    settings = load_settings(path)
+    assert settings.destination_for_phone("00008101-001125D42E81001E") == Path("mine")
+    assert settings.destination_for_phone(old) == Path("old")
+    assert settings.destination_for_phone("00008110-000A1B2C3D4E5F60") == Path("other")
+    assert Settings().destination_for_phone(old) is None
+
+
+@pytest.mark.parametrize(
+    ("destinations", "message"),
+    [
+        ('{"my phone": "a"}', "is not a UDID"),
+        (
+            '{"00008101-001125D42E81001E": "a", "00008101001125D42E81001E": "b"}',
+            "more than once",
+        ),
+    ],
+)
+def test_invalid_destinations(tmp_path: Path, destinations: str, message: str) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(f'{{"destinations": {destinations}}}')
+    with pytest.raises(SettingsError, match=message):
+        load_settings(path)

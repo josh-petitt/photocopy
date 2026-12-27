@@ -20,6 +20,11 @@ from pymobiledevice3.services.afc import AfcService
 from photocopy import copier
 
 PHOTOS_DIR = "/DCIM"
+# The edits of each photo, in <folder>/<photo name>/Adjustments. File Explorer shows these
+# beside the photo itself; see ``shown_name``.
+EDITS_DIR = "/PhotoData/Mutations/DCIM"
+EDIT_SETTINGS = "Adjustments.plist"
+EDITED_PHOTO = "FullSizeRender"  # With the extension of a picture or movie.
 CHUNK_SIZE = 4 * 1024 * 1024  # The most AFC reads in one request.
 
 
@@ -40,6 +45,35 @@ class PhoneFile:
     size: int
     device_id: str = field(default="", compare=False)
     modified_at: datetime | None = field(default=None, compare=False)
+
+
+def shown_name(path: str) -> str:
+    """Return the name File Explorer normally shows for the file at a real path.
+
+    That is the file's own name, except for the edits of a photo. Those of IMG_0001.HEIC are
+    shown as IMG_0001.AAE (the edit settings) and IMG_E0001.HEIC (the edited photo). The
+    photo can have an IMG_0001.AAE in /DCIM too, so File Explorer shows that name twice.
+    """
+    file = PurePosixPath(path)
+    if PurePosixPath(EDITS_DIR) not in file.parents:
+        return file.name
+    photo = file.parent.parent.name
+    if file.name == EDIT_SETTINGS:
+        return f"{photo}.AAE"
+    return photo.replace("IMG_", "IMG_E", 1) + file.suffix.upper()
+
+
+@dataclass(frozen=True)
+class CopyHashes:
+    """The SHA-1 hashes of a copied file, in hexadecimal. They match in a good copy.
+
+    Attributes:
+        phone: The hash of the original, calculated by the iPhone.
+        copy: The hash of the copy, calculated by reading it back from the destination.
+    """
+
+    phone: str
+    copy: str
 
 
 async def _stat(afc: AfcService, path: str) -> tuple[int, datetime] | None:
@@ -134,7 +168,7 @@ class PhoneSession:
         return self._afc
 
     async def photo_files(self) -> list[PhoneFile]:
-        """Return every file in the folders of /DCIM, sorted by path."""
+        """Return every file in the folders of /DCIM, then the edits of those photos."""
         found = []
         for folder in sorted(await self.afc.listdir(PHOTOS_DIR)):
             for name in sorted(await self.afc.listdir(f"{PHOTOS_DIR}/{folder}")):
@@ -144,34 +178,72 @@ class PhoneSession:
                     continue
                 size, modified_at = int(stat["st_size"]), stat["st_mtime"].astimezone(UTC)
                 found.append(PhoneFile(path, size, self.udid, modified_at))
+        return found + await self._edit_files()
+
+    async def _list_if_exists(self, path: str) -> list[str]:
+        """Return the sorted entry names of a directory; none if it does not exist."""
+        try:
+            return sorted(await self.afc.listdir(path))
+        except AfcFileNotFoundError:
+            return []
+
+    async def _edit_files(self) -> list[PhoneFile]:
+        """Return the edit settings and edited photos in ``EDITS_DIR``, sorted by path."""
+        found = []
+        for folder in await self._list_if_exists(EDITS_DIR):
+            for photo in await self._list_if_exists(f"{EDITS_DIR}/{folder}"):
+                edits = f"{EDITS_DIR}/{folder}/{photo}/Adjustments"
+                for name in await self._list_if_exists(edits):
+                    # Other files here are working files that File Explorer does not show.
+                    if name != EDIT_SETTINGS and PurePosixPath(name).stem != EDITED_PHOTO:
+                        continue
+                    if stat := await _stat(self.afc, f"{edits}/{name}"):
+                        found.append(PhoneFile(f"{edits}/{name}", stat[0], self.udid, stat[1]))
         return found
 
-    async def copy_file(self, source: PhoneFile, destination: Path) -> None:
-        """Copy ``source`` to ``destination``, opening it read-only on the iPhone."""
+    async def copy_file(self, source: PhoneFile, destination: Path) -> CopyHashes:
+        """Copy ``source`` to ``destination``, opening it read-only on the iPhone.
+
+        The copy is read back, and must have the same hash as ``source`` on the iPhone.
+        Returns both hashes.
+        """
+        phone_sha1 = (await self.afc.get_file_hash(source.path)).hex()
+        copy_sha1 = ""
+
+        def verify(copy: Path) -> None:
+            """Hash ``copy``, raising CopyError if it differs from the original."""
+            nonlocal copy_sha1
+            copy_sha1 = copier.file_sha1(copy)
+            if copy_sha1 != phone_sha1:
+                raise copier.CopyError(
+                    f"the copy is corrupted: its SHA-1 is {copy_sha1}, not {phone_sha1}"
+                )
+
         handle = await self.afc.fopen(source.path, "r")
         try:
-            with copier.verified_file(destination, source.size) as file:
+            with copier.verified_file(destination, source.size, verify) as file:
                 while chunk := await self.afc.fread(handle, CHUNK_SIZE):
                     file.write(chunk)
         finally:
             await self.afc.fclose(handle)
+        return CopyHashes(phone_sha1, copy_sha1)
 
 
-async def copy_file(source: PhoneFile, destination: Path) -> None:
-    """Copy ``source`` to ``destination`` in a session of its own."""
+async def copy_file(source: PhoneFile, destination: Path) -> CopyHashes:
+    """Copy ``source`` to ``destination`` in a session of its own; return the hashes."""
     async with PhoneSession() as session:
-        await session.copy_file(source, destination)
+        return await session.copy_file(source, destination)
 
 
 class PhoneIndex:
     """The files on the iPhone, for finding the real file behind a File Explorer path."""
 
     def __init__(self, files: Iterable[PhoneFile]) -> None:
-        """Index ``files`` by name and by size."""
+        """Index ``files`` by the name File Explorer shows and by size."""
         self._by_name = defaultdict[str, list[PhoneFile]](list)
         self._by_size = defaultdict[int, list[PhoneFile]](list)
         for file in files:
-            self._by_name[PurePosixPath(file.path).name].append(file)
+            self._by_name[shown_name(file.path)].append(file)
             self._by_size[file.size].append(file)
 
     def find(self, name: str, size: int | None) -> list[PhoneFile]:

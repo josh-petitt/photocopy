@@ -1,9 +1,11 @@
 """Compare files on the iPhone with their copies in the destination folder."""
 
+import glob
 import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import count, groupby
 from pathlib import Path, PurePosixPath
 
 from photocopy import explorer
@@ -139,9 +141,49 @@ def check_dirs(destination_root: Path) -> Iterator[DirStatus]:
 
 def check_copy(source_root: str, destination_root: Path) -> Iterator[CopyStatus]:
     """Yield the copy status of every file under ``source_root`` on the iPhone."""
-    for source, entry in explorer.walk(source_root):
-        destination = destination_for(source, source_root, destination_root)
-        yield CopyStatus(source, destination, entry.size, _size(destination), entry.id)
+    # ``walk`` yields the files that share a name in a folder one after another.
+    for _, group in groupby(
+        explorer.walk(source_root), lambda file: (PurePosixPath(file[0]).parent, file[1].name)
+    ):
+        files = list(group)
+        destinations = [destination_for(path, source_root, destination_root) for path, _ in files]
+        if len(files) > 1:
+            destinations = _match_duplicates(destinations, [entry.size for _, entry in files])
+        for (source, entry), destination in zip(files, destinations, strict=True):
+            yield CopyStatus(source, destination, entry.size, _size(destination), entry.id)
+
+
+def _match_duplicates(destinations: list[Path], sizes: list[int | None]) -> list[Path]:
+    """Return where each of several iPhone files that share a name is, or should be, copied.
+
+    ``destinations`` are their default paths: "IMG_0001.AAE", "IMG_0001 (2).AAE", etc. Copies
+    made with File Explorer can have any number, since Windows counts up over all the files
+    copied together: "IMG_0001 (1).AAE", "IMG_0002 (2).AAE". So an existing copy with any
+    number is recognized by its size. The other files keep their default path, or get the
+    next free number if that path already holds the copy of another of the files.
+    """
+    first = destinations[0]
+    copies = {first: _size(first)}
+    for path in sorted(first.parent.glob(f"{glob.escape(first.stem)} (*){first.suffix}")):
+        if _NUMBER.sub("", path.stem) == first.stem:
+            copies[path] = _size(path)
+    matched: dict[int, Path] = {}
+    for i, (default, size) in enumerate(zip(destinations, sizes, strict=True)):
+        for path in (default, *copies):  # Prefer the default path.
+            if size is not None and copies.get(path) == size and path not in matched.values():
+                matched[i] = path
+                break
+    taken = set(matched.values())
+    reserved = {*copies, *(d for i, d in enumerate(destinations) if i not in matched)}
+    result = []
+    for i, default in enumerate(destinations):
+        path = matched.get(i, default)
+        if i not in matched and path in taken:
+            numbered = (first.with_stem(f"{first.stem} ({n})") for n in count(2))
+            path = next(p for p in numbered if p not in taken | reserved)
+        taken.add(path)
+        result.append(path)
+    return result
 
 
 def original_name(source: str) -> str:

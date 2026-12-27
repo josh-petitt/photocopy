@@ -15,6 +15,7 @@ from sqlalchemy import (
     create_engine,
     inspect,
     select,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
@@ -40,6 +41,9 @@ class CopiedFile(Base):
         size: The file size in bytes.
         modified_at: When the file was last modified on the iPhone, in UTC.
         copied_at: When the file was copied, in UTC.
+        phone_sha1: The SHA-1 hash of the original in hexadecimal, calculated by the
+            iPhone; None for files recorded before hashes were stored.
+        copy_sha1: The same for the copy, calculated by reading it from the destination.
         image_metadata: The image's EXIF metadata; None for files without it.
     """
 
@@ -55,6 +59,8 @@ class CopiedFile(Base):
     copied_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
+    phone_sha1: Mapped[str | None] = mapped_column(String)
+    copy_sha1: Mapped[str | None] = mapped_column(String)
     image_metadata: Mapped[ImageMetadata | None] = relationship(
         back_populates="copied_file", cascade="all, delete-orphan"
     )
@@ -123,13 +129,19 @@ def list_copied_files(path: Path = DEFAULT_DATABASE) -> list[CopiedFile]:
         engine.dispose()
 
 
+def _missing_columns(engine: Engine) -> list[str]:
+    """Return the hash columns that copied_files lacks, as in an older database."""
+    existing = {column["name"] for column in inspect(engine).get_columns(CopiedFile.__tablename__)}
+    return [name for name in ("phone_sha1", "copy_sha1") if name not in existing]
+
+
 def is_initialized(path: Path = DEFAULT_DATABASE) -> bool:
-    """Return whether the database exists and has the copied_files table. Only reads."""
+    """Return whether the database exists and has an up-to-date copied_files table. Only reads."""
     if not path.is_file():
         return False
     engine = get_engine(path, read_only=True)
     try:
-        return inspect(engine).has_table(CopiedFile.__tablename__)
+        return inspect(engine).has_table(CopiedFile.__tablename__) and not _missing_columns(engine)
     finally:
         engine.dispose()
 
@@ -142,6 +154,8 @@ def record_copy(
     destination_path: str,
     size: int,
     modified_at: datetime,
+    phone_sha1: str,
+    copy_sha1: str,
 ) -> None:
     """Record that a file was copied, replacing any earlier record of the same file."""
     engine = get_engine(path)
@@ -155,17 +169,21 @@ def record_copy(
             record.destination_path = destination_path
             record.size = size
             record.modified_at = modified_at
+            record.phone_sha1 = phone_sha1
+            record.copy_sha1 = copy_sha1
             record.copied_at = datetime.now(UTC)
     finally:
         engine.dispose()
 
 
 def init_db(path: Path = DEFAULT_DATABASE) -> None:
-    """Create the database and any missing tables.
+    """Create the database and any missing tables, and any missing hash columns.
 
-    Existing tables and rows are left untouched, so running it on an older database
-    adds the new tables.
+    Existing rows are kept, so running it on an older database brings it up to date.
     """
     engine = get_engine(path)
     Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        for name in _missing_columns(engine):
+            connection.execute(text(f"ALTER TABLE copied_files ADD COLUMN {name} VARCHAR"))
     engine.dispose()

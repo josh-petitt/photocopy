@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -20,6 +21,7 @@ class FakeAfc:
     def __init__(self, files: dict[str, bytes], fail_after: int | None = None) -> None:
         self.files = files
         self.fail_after = fail_after  # Raise on reads after this many bytes.
+        self.hashed: dict[str, bytes] = {}  # Contents to hash, if not those in files.
         self.modes: list[str] = []
         self.open_handles: set[int] = set()
         self.positions: dict[int, tuple[str, int]] = {}
@@ -64,6 +66,9 @@ class FakeAfc:
         chunk = self.files[path][position : position + size]
         self.positions[handle] = (path, position + len(chunk))
         return chunk
+
+    async def get_file_hash(self, path: str) -> bytes:
+        return hashlib.sha1(self.hashed.get(path, self.files[path])).digest()
 
     async def fclose(self, handle: int) -> None:
         self.open_handles.discard(handle)
@@ -208,6 +213,25 @@ def test_session_copies_several_files(fake_afc: FakeAfc, tmp_path: Path) -> None
     assert fake_afc.open_handles == set()
 
 
+@pytest.mark.usefixtures("fake_afc")
+def test_copy_file_returns_hashes(tmp_path: Path) -> None:
+    source = PhoneFile("/DCIM/112APPLE/IMG_3859.MOV", 10)
+    hashes = asyncio.run(device.copy_file(source, tmp_path / "a"))
+    sha1 = hashlib.sha1(b"x" * 10).hexdigest()
+    assert hashes == device.CopyHashes(phone=sha1, copy=sha1)
+
+
+def test_corrupted_copy_is_not_kept(fake_afc: FakeAfc, tmp_path: Path) -> None:
+    source = PhoneFile("/DCIM/112APPLE/IMG_3859.MOV", 10)
+    fake_afc.hashed[source.path] = b"x" * 9 + b"y"  # The same size as what is read.
+    (tmp_path / "a").write_bytes(b"old")
+    with pytest.raises(copier.CopyError, match="the copy is corrupted"):
+        asyncio.run(device.copy_file(source, tmp_path / "a"))
+    assert [p.name for p in tmp_path.iterdir()] == ["a"]  # No .partial file.
+    assert (tmp_path / "a").read_bytes() == b"old"
+    assert fake_afc.open_handles == set()
+
+
 def test_session_needs_connecting() -> None:
     with pytest.raises(RuntimeError, match="not connected"):
         _ = device.PhoneSession().afc
@@ -233,3 +257,36 @@ def test_index_falls_back_to_size() -> None:
     assert INDEX.find("IMG_1167.MOV", 20) == [PhoneFile("/DCIM/113APPLE/IMG_3859.MOV", 20)]
     assert len(INDEX.find("IMG_1167.AAE", 1)) == 2  # Ambiguous; the caller decides.
     assert INDEX.find("IMG_1167.MOV", 999) == []
+
+
+EDITS = "/PhotoData/Mutations/DCIM/113APPLE/IMG_3860/Adjustments"
+
+
+def test_shown_name() -> None:
+    assert device.shown_name("/DCIM/113APPLE/IMG_3860.AAE") == "IMG_3860.AAE"
+    assert device.shown_name(f"{EDITS}/Adjustments.plist") == "IMG_3860.AAE"
+    assert device.shown_name(f"{EDITS}/FullSizeRender.heic") == "IMG_E3860.HEIC"
+
+
+def test_photo_files_includes_edits(fake_afc: FakeAfc) -> None:
+    fake_afc.files |= {
+        "/DCIM/113APPLE/IMG_3860.AAE": b"a" * 4,
+        f"{EDITS}/Adjustments.plist": b"b" * 5,
+        f"{EDITS}/FullSizeRender.heic": b"c" * 6,
+        f"{EDITS}/PenultimateFullSizeRender.heic": b"d" * 7,  # Not shown in File Explorer.
+    }
+
+    async def photo_files() -> list[PhoneFile]:
+        async with device.PhoneSession() as session:
+            return await session.photo_files()
+
+    files = asyncio.run(photo_files())
+    assert files[-2:] == [
+        PhoneFile(f"{EDITS}/Adjustments.plist", 5),
+        PhoneFile(f"{EDITS}/FullSizeRender.heic", 6),
+    ]
+    assert len(files) == 6
+    index = device.PhoneIndex(files)
+    assert index.find("IMG_3860.AAE", 4) == [PhoneFile("/DCIM/113APPLE/IMG_3860.AAE", 4)]
+    assert index.find("IMG_3860.AAE", 5) == [PhoneFile(f"{EDITS}/Adjustments.plist", 5)]
+    assert index.find("IMG_E3860.HEIC", 6) == [PhoneFile(f"{EDITS}/FullSizeRender.heic", 6)]

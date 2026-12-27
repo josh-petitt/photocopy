@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -134,6 +134,25 @@ def test_init_db_adds_image_metadata_to_older_database(tmp_path: Path) -> None:
         assert session.query(CopiedFile).count() == 1
 
 
+def test_init_db_adds_hashes_to_older_database(tmp_path: Path) -> None:
+    path = tmp_path / "photocopy.db"
+    init_db(path)
+    engine = get_engine(path)
+    with Session(engine) as session:
+        session.add(make_file())
+        session.commit()
+        session.execute(text("ALTER TABLE copied_files DROP COLUMN phone_sha1"))
+        session.execute(text("ALTER TABLE copied_files DROP COLUMN copy_sha1"))
+        session.commit()
+    engine.dispose()
+    assert not is_initialized(path)
+
+    init_db(path)
+    assert is_initialized(path)
+    [file] = list_copied_files(path)
+    assert (file.size, file.phone_sha1, file.copy_sha1) == (1234, None, None)
+
+
 def test_image_metadata_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "photocopy.db"
     init_db(path)
@@ -178,7 +197,7 @@ def test_record_copy_adds_then_replaces(tmp_path: Path) -> None:
     database = tmp_path / "photocopy.db"
     init_db(database)
 
-    def record(destination_path: str, size: int) -> None:
+    def record(destination_path: str, size: int, sha1: str) -> None:
         record_copy(
             database,
             device_id="00008110-000A1B2C3D4E5F60",
@@ -186,14 +205,18 @@ def test_record_copy_adds_then_replaces(tmp_path: Path) -> None:
             destination_path=destination_path,
             size=size,
             modified_at=datetime(2022, 12, 24, 18, 30, tzinfo=UTC),
+            phone_sha1=sha1,
+            copy_sha1=sha1 + "copy",
         )
 
-    record(r"U:\a\IMG_3859.MOV", 10)
+    record(r"U:\a\IMG_3859.MOV", 10, "aa")
     [first] = list_copied_files(database)
-    record(r"U:\b\IMG_3859.MOV", 20)
+    record(r"U:\b\IMG_3859.MOV", 20, "bb")
     [second] = list_copied_files(database)
     assert second.id == first.id
     assert (second.destination_path, second.size) == (r"U:\b\IMG_3859.MOV", 20)
+    assert (first.phone_sha1, first.copy_sha1) == ("aa", "aacopy")
+    assert (second.phone_sha1, second.copy_sha1) == ("bb", "bbcopy")
     assert second.copied_at >= first.copied_at
     record_copy(  # Another phone's file of the same path is a separate record.
         database,
@@ -202,5 +225,7 @@ def test_record_copy_adds_then_replaces(tmp_path: Path) -> None:
         destination_path=r"U:\c\IMG_3859.MOV",
         size=30,
         modified_at=datetime(2022, 12, 24, tzinfo=UTC),
+        phone_sha1="cc",
+        copy_sha1="cc",
     )
     assert len(list_copied_files(database)) == 2

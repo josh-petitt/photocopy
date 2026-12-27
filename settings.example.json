@@ -1,5 +1,8 @@
 {
     "destination": "\\\\nas\\photos",
+    "destinations": {
+        "00008110-000A1B2C3D4E5F60": "\\\\nas\\other-phone"
+    },
     "database": "photocopy.db",
     "small_file_mb": 30,
     "picture_extensions": [".HEIC", ".JPG", ".JPEG", ".PNG", ".3GP"],

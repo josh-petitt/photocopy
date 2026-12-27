@@ -1070,9 +1070,10 @@ def fake_movie_phone(
         lookups.append((path, size))
         return found
 
-    async def fake_copy_file(source: device.PhoneFile, destination: Path) -> None:
+    async def fake_copy_file(source: device.PhoneFile, destination: Path) -> device.CopyHashes:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"m" * source.size)
+        return device.CopyHashes("phone hash", "copy hash")
 
     entries = (
         [] if explorer_size is None else [explorer.Entry("IMG_3859.MOV", False, explorer_size)]
@@ -1102,6 +1103,7 @@ def test_copy_movie(
     assert record.source_path == "/DCIM/113APPLE/IMG_3859.MOV"
     assert record.destination_path == str(tmp_path / "IMG_3859.MOV")
     assert record.size == 2_000_000
+    assert (record.phone_sha1, record.copy_sha1) == ("phone hash", "copy hash")
     # SQLite drops the time zone; the stored times are UTC.
     assert record.modified_at == MOVIE_MODIFIED.replace(tzinfo=None)
 
@@ -1112,7 +1114,7 @@ def test_copy_movie_without_database(
     fake_movie_phone(monkeypatch, tmp_path, [MOVIE], None, init_db=False)
     result = runner.invoke(app, ["--copy-movie", "/DCIM/202212__/IMG_3859.MOV", str(tmp_path)])
     assert result.exit_code == 1
-    assert "Create it with --init-db" in caplog.text
+    assert "Create or update it with --init-db" in caplog.text
     assert not (tmp_path / "IMG_3859.MOV").exists()  # Nothing copied that cannot be recorded.
     assert not (tmp_path / "photocopy.db").exists()
 
@@ -1243,6 +1245,18 @@ def test_list_db(
         session.add(
             db.CopiedFile(
                 device_id="00008101-001125D42E81001E",
+                source_path="/DCIM/114APPLE/IMG_4090.AAE",
+                destination_path=r"U:\Photos\202303__\IMG_4090.AAE",
+                size=1_100,
+                modified_at=datetime(2023, 3, 1, tzinfo=UTC),
+                copied_at=datetime(2026, 12, 27, 9, 30, tzinfo=UTC),
+                phone_sha1="ab" * 20,
+                copy_sha1="ab" * 20,
+            )
+        )
+        session.add(  # Recorded before hashes were stored.
+            db.CopiedFile(
+                device_id="00008101-001125D42E81001E",
                 source_path="/DCIM/202303__/IMG_4089.MOV",
                 destination_path=r"U:\Photos\202303__\IMG_4089.MOV",
                 size=369_100_000,
@@ -1254,9 +1268,11 @@ def test_list_db(
     result = runner.invoke(app, ["--list-db"])
     assert result.exit_code == 0
     assert caplog.messages == [
-        "2026-12-26 09:30    369.1 MB  '/DCIM/202303__/IMG_4089.MOV' -> "
-        r"'U:\Photos\202303__\IMG_4089.MOV'",
-        f"1 files in '{database}'",
+        f"2026-12-26 09:30    369.1 MB  {'-':40}  00008101-001125D42E81001E  "
+        r"'/DCIM/202303__/IMG_4089.MOV' -> 'U:\Photos\202303__\IMG_4089.MOV'",
+        f"2026-12-27 09:30      1.1 KB  {'ab' * 20}  00008101-001125D42E81001E  "
+        r"'/DCIM/114APPLE/IMG_4090.AAE' -> 'U:\Photos\202303__\IMG_4090.AAE'",
+        f"2 files in '{database}'",
     ]
 
 
@@ -1482,12 +1498,13 @@ class FakeSession:
             for path, size in self.files.items()
         ]
 
-    async def copy_file(self, source: device.PhoneFile, destination: Path) -> None:
+    async def copy_file(self, source: device.PhoneFile, destination: Path) -> device.CopyHashes:
         if source.path in self.fail:
             raise copier.CopyError(f"read 0 of {source.size} bytes")
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"p" * source.size)
         self.copied.append((source.path, destination))
+        return device.CopyHashes(f"phone {source.path}", f"copy {destination}")
 
 
 def fake_copy_dir_phone(
@@ -1581,6 +1598,10 @@ def test_copy_dir(
     assert movie.destination_path == str(month / "IMG_1167.MOV")
     assert (movie.device_id, movie.size) == ("00008101-001125D42E81001E", 6)
     assert movie.modified_at == MOVIE_MODIFIED.replace(tzinfo=None)
+    assert (movie.phone_sha1, movie.copy_sha1) == (
+        "phone /DCIM/101APPLE/IMG_4359.MOV",
+        f"copy {month / 'IMG_1167.MOV'}",
+    )
 
 
 def test_copy_dir_default_destination(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1634,6 +1655,34 @@ def test_copy_dir_failures(
     assert [r.source_path for r in records] == ["/DCIM/100APPLE/e.HEIC"]
 
 
+def test_copy_dir_copies_edits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    month = tmp_path / "202612__"
+    month.mkdir()
+    source = "/DCIM/202612__/"
+    edits = "/PhotoData/Mutations/DCIM/100APPLE/IMG_1/Adjustments"
+    statuses = [
+        copycheck.CopyStatus(source + "IMG_1.AAE", month / "IMG_1.AAE", 10, None),
+        copycheck.CopyStatus(source + "IMG_1 (2).AAE", month / "IMG_1 (2).AAE", 11, None),
+        copycheck.CopyStatus(source + "IMG_E1.HEIC", month / "IMG_E1.HEIC", 12, None),
+    ]
+    session = FakeSession(
+        {
+            "/DCIM/100APPLE/IMG_1.AAE": 10,
+            f"{edits}/Adjustments.plist": 11,
+            f"{edits}/FullSizeRender.heic": 12,
+        }
+    )
+    fake_copy_dir_phone(monkeypatch, tmp_path, statuses, session)
+    result = runner.invoke(app, ["--copy-dir", "/DCIM/202612__", str(month)])
+    assert result.exit_code == 0
+    assert session.copied == [
+        ("/DCIM/100APPLE/IMG_1.AAE", month / "IMG_1.AAE"),
+        (f"{edits}/Adjustments.plist", month / "IMG_1 (2).AAE"),
+        (f"{edits}/FullSizeRender.heic", month / "IMG_E1.HEIC"),
+    ]
+    assert len(db.list_copied_files(tmp_path / "photocopy.db")) == 3
+
+
 def test_copy_dir_does_not_copy_one_file_twice(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1660,7 +1709,7 @@ def test_copy_dir_checks_before_copying(
     fake_copy_dir_phone(monkeypatch, tmp_path, copy_dir_statuses(month), session, init_db=False)
     result = runner.invoke(app, ["--copy-dir", "/DCIM/202612__", str(month)])
     assert result.exit_code == 1
-    assert "Create it with --init-db" in caplog.text
+    assert "Create or update it with --init-db" in caplog.text
     assert session.copied == []
 
     db.init_db(tmp_path / "photocopy.db")
@@ -1695,3 +1744,59 @@ def test_copy_dir_cannot_combine_with_single_file_options() -> None:
     result = runner.invoke(app, ["--copy-dir", "--copy-movie", "/DCIM/202612__/IMG_1.MOV"])
     assert result.exit_code == 2
     assert "cannot be combined" in " ".join(result.output.replace("│", " ").split())
+
+
+MY_PHONE = "00008101-001125D42E81001E"
+OTHER_PHONE = "00008110-000A1B2C3D4E5F60"
+
+
+@pytest.mark.parametrize(
+    ("udids", "default", "expected"),
+    [
+        ([MY_PHONE], '"destination": "photos", ', Path("mine") / "202612__"),
+        ([OTHER_PHONE], '"destination": "photos", ', Path("photos") / "202612__"),
+        ([OTHER_PHONE], "", f"No destination folder for iPhone {OTHER_PHONE}"),
+        ([], '"destination": "photos", ', "No iPhone found"),
+        ([MY_PHONE, OTHER_PHONE], "", "More than one iPhone is connected"),
+    ],
+)
+def test_destination_by_phone(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    udids: list[str],
+    default: str,
+    expected: Path | str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "photos").mkdir()
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "settings.json").write_text(
+        f'{{{default}"destinations": {{"{MY_PHONE}": "mine"}}}}'
+    )
+    used: list[Path] = []
+
+    def fake_check_copy(source: str, dest: Path) -> list[copycheck.CopyStatus]:
+        used.append(dest)
+        return []
+
+    monkeypatch.setattr(usb, "connected_udids", lambda: udids)
+    monkeypatch.setattr(copycheck, "check_copy", fake_check_copy)
+    result = runner.invoke(app, ["--check-copy", "/DCIM/202612__"])
+    if isinstance(expected, Path):
+        assert result.exit_code == 0
+        assert used == [expected]
+    else:
+        assert result.exit_code == 1
+        assert expected in caplog.text
+        assert used == []
+
+
+def test_settings_shows_destinations(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "settings.json").write_text(f'{{"destinations": {{"{MY_PHONE}": "mine"}}}}')
+    result = runner.invoke(app, ["--settings"])
+    assert result.exit_code == 0
+    assert f"{MY_PHONE} -> 'mine'" in caplog.text

@@ -5,6 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError, field_validator
 
 from photocopy.db import DEFAULT_DATABASE
+from photocopy.usb import normalize_udid
 
 SETTINGS_FILE = Path("settings.json")
 
@@ -17,7 +18,9 @@ class Settings(BaseModel):
     """Settings from settings.json; missing keys use their defaults.
 
     Attributes:
-        destination: The destination root folder, matching /DCIM on the iPhone.
+        destination: The destination root folder, matching /DCIM on the iPhone, for every
+            iPhone that is not in ``destinations``.
+        destinations: The destination root folders of specific iPhones, by UDID.
         database: The path to the SQLite database.
         small_file_mb: Files below this many MB count as small.
         picture_extensions: The upper-case file extensions copied by --copy-pictures.
@@ -27,10 +30,25 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     destination: Path | None = None
+    destinations: dict[str, Path] = {}
     database: Path = DEFAULT_DATABASE
     small_file_mb: PositiveInt = 30
     picture_extensions: tuple[str, ...] = (".HEIC", ".JPG", ".PNG")
     movie_extensions: tuple[str, ...] = (".MOV",)
+
+    @field_validator("destinations")
+    @classmethod
+    def _normalize_udids(cls, destinations: dict[str, Path]) -> dict[str, Path]:
+        """Write each UDID as the iPhone gives it, so hyphens and case do not matter."""
+        normalized: dict[str, Path] = {}
+        for text, path in destinations.items():
+            udid = normalize_udid(text)
+            if udid is None:
+                raise ValueError(f'"{text}" is not a UDID like "00008101-001125D42E81001E"')
+            if udid in normalized:
+                raise ValueError(f'"{udid}" is given more than once')
+            normalized[udid] = path
+        return normalized
 
     @field_validator("picture_extensions", "movie_extensions")
     @classmethod
@@ -40,6 +58,10 @@ class Settings(BaseModel):
             if not extension.startswith(".") or len(extension) < 2:
                 raise ValueError(f'"{extension}" is not an extension like ".HEIC"')
         return tuple(extension.upper() for extension in extensions)
+
+    def destination_for_phone(self, udid: str) -> Path | None:
+        """Return the destination root folder for an iPhone, or None if there is none."""
+        return self.destinations.get(udid, self.destination)
 
     @property
     def small_file_bytes(self) -> int:
